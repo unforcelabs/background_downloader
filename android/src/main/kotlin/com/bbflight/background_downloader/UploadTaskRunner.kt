@@ -108,7 +108,9 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     ): TaskStatus {
         val (filename, fileUri) = UriUtils.unpack(task.filename)
         var resolvedMimeType = task.mimeType
-        val (fileSize, inputStream) = withContext(Dispatchers.IO) { // Use Dispatchers.IO for file operations
+        // Opening is deferred until the range has been checked, on the same
+        // dispatcher as use/close, so cancellation cannot leak a provider stream.
+        val source: Pair<Long?, (() -> InputStream?)?> = withContext(Dispatchers.IO) {
             if (fileUri != null) {
                 try {
                     if (filename == null) {
@@ -144,24 +146,14 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             }
                         if (resolvedMimeType.isEmpty()) resolvedMimeType =
                             getMimeType(contentResolver, fileUri)
-                        // Get InputStream from URI
-                        val inputStream = contentResolver.openInputStream(fileUri) ?: run {
-                            val message = "Could not open input stream for URI: $fileUri"
-                            Log.w(TAG, message)
-                            taskException = TaskException(
-                                ExceptionType.fileSystem,
-                                description = message
-                            )
-                            return@withContext Pair(null, null) // Return nulls to indicate failure
-                        }
-                        Pair(fileSize, inputStream)
+                        Pair(fileSize, { contentResolver.openInputStream(fileUri) })
                     } else {
                         // a file:// Uri scheme is interpreted as a regular file path
                         val file = fileUri.toFile()
                         val fileSize = file.length()
                         if (resolvedMimeType.isEmpty()) resolvedMimeType =
                             getMimeType(file.name)
-                        Pair(fileSize, FileInputStream(file))
+                        Pair(fileSize, { FileInputStream(file) })
                     }
                 } catch (e: Exception) {
                     val message = "Error processing URI: ${task.directory}"
@@ -196,35 +188,16 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 }
                 if (resolvedMimeType.isEmpty()) resolvedMimeType =
                     getMimeType(file.name)
-                Pair(fileSize, FileInputStream(file))
+                Pair(fileSize, { FileInputStream(file) })
             }
         }
-        // Check for failures in getting fileSize and inputStream
-        if (fileSize == null || inputStream == null) {
+        val (fileSize, openStream) = source
+        if (fileSize == null || openStream == null) return TaskStatus.failed
+        val range = binaryUploadRange(task.headers, fileSize) ?: run {
+            taskException = TaskException(ExceptionType.general, description = "Invalid upload range or file size")
             return TaskStatus.failed
         }
-        // Extract Range header information
-        var start = 0L
-        var end = fileSize - 1 // Default to the whole file
-        val rangeHeader = task.headers["Range"]
-        if (rangeHeader != null) {
-            val match = Regex("""bytes=(\d+)-(\d*)""").find(rangeHeader)
-            if (match != null) {
-                start = match.groupValues[1].toLong()
-                if (match.groupValues.size > 2 && match.groupValues[2].isNotEmpty()) {
-                    end = match.groupValues[2].toLong()
-                }
-            } else {
-                val message = "Invalid Range header $rangeHeader"
-                Log.w(TAG, message)
-                taskException = TaskException(
-                    ExceptionType.general,
-                    description = message
-                )
-                return TaskStatus.failed
-            }
-        }
-        val contentLength = end - start + 1
+        val contentLength = range.last - range.first + 1
         determineRunInForeground(task, contentLength)
         context.updateEstimatedNetworkBytes(0L, contentLength)
         Log.d(TAG, "Binary upload for taskId ${task.taskId}")
@@ -241,17 +214,18 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         connection.setRequestProperty("Content-Length", contentLength.toString())
         connection.setFixedLengthStreamingMode(contentLength)
         return withContext(Dispatchers.IO) {
+            val inputStream = openStream() ?: run {
+                taskException = TaskException(ExceptionType.fileSystem, description = "Could not open upload stream")
+                return@withContext TaskStatus.failed
+            }
             inputStream.use { fis ->
-                if (rangeHeader != null) {
-                    // Special treatment for partial uploads
-                    fis.skip(start)
-                }
+                fis.skipUploadPrefix(range.first)
                 LimitedInputStream(fis, contentLength).use { limitedInputStream ->
                     DataOutputStream(connection.outputStream.buffered()).use { outputStream ->
                         return@withContext transferBytes(
                             limitedInputStream,
                             outputStream,
-                            if (rangeHeader != null) contentLength else fileSize,
+                            contentLength,
                             task
                         )
                     }
