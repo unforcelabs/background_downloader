@@ -115,6 +115,16 @@ FileDownloader().database.updates.listen((record) {
 
 Note that database updates happen _after_ status or progress updates, so if you are listening to both, you will see the status update first, and then the database update.
 
+If you remove completed tasks, do so from `database.updates` after the write. A raw task callback can run while the write is still queued. Late progress still reaches your callback or task listener. It cannot change a stored final status or recreate a deleted record.
+
+### Reading tracked tasks on startup
+
+Register listeners before calling `start()`. Await `start()` before using the database to decide whether to enqueue missing work. If you manage tracking yourself, enable it before awaiting `resumeFromBackground()`.
+
+Concurrent callers share the first replay of stored native events. The replay waits for queued tracking writes to finish. New live events can still arrive afterward, and async work started by your callbacks may still be running. Keep listening for those updates.
+
+If initialization or a tracking write fails, the startup future reports the error. Retry startup before relying on the records. While this downloader is alive, it can retry a failed replayed status write without invoking your callback twice. A newer status for the same task ID replaces the failed one.
+
 ### Database storage engines
 
 By default, the downloader uses a modified version of the [localstore](https://pub.dev/packages/localstore) package. To use a different persistent storage solution (e.g. SQLite), create a class that implements the [PersistentStorage](https://pub.dev/documentation/background_downloader/latest/background_downloader/PersistentStorage-class.html) interface, and initialize the downloader by calling `FileDownloader(persistentStorage: MyPersistentStorage())` *before* the first use of the `FileDownloader`.

@@ -40,11 +40,17 @@ abstract base class BaseDownloader {
   /// [ParallelDownloadTask]
   static const chunkGroup = 'chunk';
 
-  /// Completes when initialization is complete and downloader ready for use
-  final _readyCompleter = Completer<bool>();
+  Future<bool>? _initialization;
 
   /// True when initialization is complete and downloader ready for use
-  Future<bool> get ready => _readyCompleter.future;
+  Future<bool> get ready =>
+      _initialization ??= initialize().then(
+        (_) => true,
+        onError: (Object error, StackTrace stack) {
+          _initialization = null;
+          Error.throwWithStackTrace(error, stack);
+        },
+      );
 
   /// Persistent storage
   late final PersistentStorage _storage;
@@ -106,9 +112,12 @@ abstract base class BaseDownloader {
   /// Permissions service object
   final permissionsService = PermissionsService.instance();
 
-  /// Stream to serialize database updates
-  final _databaseUpdates =
-      StreamController<(Task, TaskStatus?, double?, int, TaskException?)>();
+  /// Serialize writes and the end-of-replay marker in the same queue.
+  final _databaseUpdates = StreamController<Future<void> Function()>();
+  Future<void>? _replay;
+  (Object, StackTrace)? _replayError;
+  Task? _replayingTask;
+  final _pendingStatuses = <String, Future<void> Function()>{};
 
   BaseDownloader();
 
@@ -127,7 +136,8 @@ abstract base class BaseDownloader {
     };
     instance._storage = persistentStorage;
     instance.database = database;
-    unawaited(instance.initialize());
+    // Begin eagerly. Concurrent callers of ready share the result or error.
+    instance.ready.ignore();
     return instance;
   }
 
@@ -139,18 +149,7 @@ abstract base class BaseDownloader {
   @mustCallSuper
   Future<void> initialize() async {
     await _storage.initialize();
-    _databaseUpdates.stream
-        .asyncMap((data) async {
-          await _consumeUpdateTaskInDatabase(
-            data.$1,
-            data.$2,
-            data.$3,
-            data.$4,
-            data.$5,
-          );
-        })
-        .listen((_) {});
-    _readyCompleter.complete(true);
+    _databaseUpdates.stream.asyncMap((write) => write()).listen((_) {});
   }
 
   /// Configures the downloader
@@ -205,9 +204,18 @@ abstract base class BaseDownloader {
   Future<(String, String)> configureItem((String, dynamic) configItem);
 
   /// Retrieve data that was stored locally because it could not be
-  /// delivered to the downloader
-  Future<void> retrieveLocallyStoredData() async {
-    if (!retrievedLocallyStoredData) {
+  /// delivered to the downloader. Concurrent callers share one native replay.
+  Future<void> retrieveLocallyStoredData() {
+    if (retrievedLocallyStoredData) return Future.value();
+    return _replay ??= _restoreUpdates().whenComplete(() {
+      _replay = null;
+      _replayError = null;
+    });
+  }
+
+  Future<void> _restoreUpdates() async {
+    await ready;
+    try {
       final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
       for (var jsonString in resumeDataMap.values) {
         final resumeData = ResumeData.fromJsonString(jsonString);
@@ -217,8 +225,20 @@ abstract base class BaseDownloader {
       final statusUpdateMap = await popUndeliveredData(
         Undelivered.statusUpdates,
       );
+      // Native pop consumes the updates. Retry failed persistence only, without
+      // dispatching callbacks again or overwriting a newer status for that ID.
+      for (final entry in _pendingStatuses.entries) {
+        if (!statusUpdateMap.containsKey(entry.key)) {
+          _databaseUpdates.add(() async {
+            if (_pendingStatuses[entry.key] == entry.value) await entry.value();
+          });
+        }
+      }
       for (var jsonString in statusUpdateMap.values) {
-        processStatusUpdate(TaskStatusUpdate.fromJsonString(jsonString));
+        final update = TaskStatusUpdate.fromJsonString(jsonString);
+        _replayingTask = update.task;
+        processStatusUpdate(update);
+        _replayingTask = null;
       }
       final progressUpdateMap = await popUndeliveredData(
         Undelivered.progressUpdates,
@@ -226,8 +246,16 @@ abstract base class BaseDownloader {
       for (var jsonString in progressUpdateMap.values) {
         processProgressUpdate(TaskProgressUpdate.fromJsonString(jsonString));
       }
-      retrievedLocallyStoredData = true;
+    } finally {
+      _replayingTask = null;
+      final drained = Completer<void>();
+      _databaseUpdates.add(() async => drained.complete());
+      await drained.future;
     }
+    if (_replayError case (final error, final stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+    retrievedLocallyStoredData = true;
   }
 
   /// Returns the [TaskNotificationConfig] for this [task] or null
@@ -1057,22 +1085,40 @@ abstract base class BaseDownloader {
   /// Insert or update the [TaskRecord] in the tracking database
   ///
   /// To ensure serialized execution of updates, asynchronously, this
-  /// adds the parameters to the [_databaseUpdates] stream for later consumption
-  /// by method [_consumeUpdateTaskInDatabase]
+  /// adds the write to the [_databaseUpdates] stream.
   void _updateTaskInDatabase(
     Task task, {
     TaskStatus? status,
     double? progress,
     int expectedFileSize = -1,
     TaskException? taskException,
-  }) async {
-    _databaseUpdates.add((
-      task,
-      status,
-      progress,
-      expectedFileSize,
-      taskException,
-    ));
+  }) {
+    Future<void> write() async {
+      try {
+        await _consumeUpdateTaskInDatabase(
+          task,
+          status,
+          progress,
+          expectedFileSize,
+          taskException,
+        );
+        if (_pendingStatuses[task.taskId] == write) {
+          _pendingStatuses.remove(task.taskId);
+        }
+      } catch (error, stack) {
+        if (_replay == null) rethrow;
+        _replayError ??= (error, stack);
+      }
+    }
+
+    if (status != null) {
+      if (identical(task, _replayingTask)) {
+        _pendingStatuses[task.taskId] = write;
+      } else {
+        _pendingStatuses.remove(task.taskId);
+      }
+    }
+    _databaseUpdates.add(write);
   }
 
   /// Execute one database update consumed from the [_databaseUpdates] stream
@@ -1085,9 +1131,12 @@ abstract base class BaseDownloader {
   ) async {
     if (trackedGroups.contains(null) || trackedGroups.contains(task.group)) {
       if (status == null && progress != null) {
-        // update existing record with progress only (provided it's not 'paused')
+        // Background replay can deliver progress after a terminal status.
+        // Copying that record could undo cleanup by a database listener.
         final existingRecord = await database.recordForId(task.taskId);
-        if (existingRecord != null && progress != progressPaused) {
+        if (existingRecord != null &&
+            existingRecord.status.isNotFinalState &&
+            progress != progressPaused) {
           await database.updateRecord(
             existingRecord.copyWith(progress: progress),
           );
@@ -1132,6 +1181,7 @@ abstract base class BaseDownloader {
   /// messages or status updates
   @mustCallSuper
   void destroy() {
+    _pendingStatuses.clear();
     tasksWaitingToRetry.clear();
     _batches.clear();
     awaitTasks.clear();

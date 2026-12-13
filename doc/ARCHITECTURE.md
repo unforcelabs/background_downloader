@@ -44,8 +44,9 @@ The Android implementation is written in Kotlin and resides in `android/src/main
     *   **`TaskWorker`**: A `CoroutineWorker` that wraps the execution logic. It delegates the actual work to a `TaskRunner`.
     *   **`TaskRunner`**: Abstract base class for running tasks. Subclasses like `DownloadTaskRunner`, `UploadTaskRunner`, and `ParallelDownloadTaskRunner` implement specific logic (using `HttpURLConnection` or similar).
 3.  **`JobScheduler` (UIDT)**:
-    *   For Android 14+ (API 34+), "User Initiated Data Transfer" (UIDT) is supported via `UIDTJobService`. This is used for high-priority tasks requiring immediate execution.
+    *   For Android 14+ (API 34+), "User Initiated Data Transfer" (UIDT) is supported via `UIDTJobService`. Immediate priority-zero jobs with a running notification qualify. The scheduler reserves distinct integer IDs in a plugin namespace and reads legacy jobs from the default namespace during upgrades.
     *   It bypasses `WorkManager` for these specific cases to comply with stricter Android foreground service restrictions.
+    *   Each running job uses its own [assigned network](https://developer.android.com/reference/android/app/job/JobParameters#getNetwork()) when opening a connection. The [network change callback](https://developer.android.com/reference/android/app/job/JobService#onNetworkChanged(android.app.job.JobParameters)) changes only that job's future connections. It leaves an active upload alone and never retries a failed request on another network. Explicit proxies are preserved. WorkManager, jobs without an assignment and direct loopback requests use the app route.
 4.  **`HoldingQueue`**:
     *   A buffer that holds tasks before submitting them to `WorkManager`. This allows for concurrency control (limiting max concurrent downloads) which `WorkManager` does not natively support with the granularity required (e.g., by host or group).
 5.  **Notifications**:

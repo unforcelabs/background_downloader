@@ -41,9 +41,9 @@ On Android and iOS only: If the `requiresWiFi` field of a `Task` is set to true,
 
 ### Priority
 
-The `priority` field must be 0 <= priority <= 10 with 0 being the highest priority, and defaults to 5. On Desktop and iOS all priority levels are supported. On Android, priority levels <5 are handled as 'expedited', and >=5 is handled as a normal task. If priority is set to 0, has an associated notification, and the task is on Android 14 (API 34) or above, the downloader will use the User Initiated Data Transfer (UIDT) service, which does not have a 9 minute timeout and is less likely to be killed by the OS.
+The `priority` field must be 0 <= priority <= 10 with 0 being the highest priority, and defaults to 5. On Desktop and iOS all priority levels are supported. On Android, priority levels <5 are handled as 'expedited', and >=5 is handled as a normal task. On Android 14 (API 34) and above, immediately scheduled priority-zero tasks with a running notification use User Initiated Data Transfer (UIDT). Completion-only notifications and delayed tasks use WorkManager. UIDT avoids the nine-minute WorkManager timeout. Check the enqueue result because Android may decline a transfer while the application is in the background.
 
-To use the UIDT service on Android 14+, you must add the following to your `AndroidManifest.xml`:
+The plugin includes the following declarations for Android 14+ in its manifest. Keep both in the merged application manifest.
 * The `RUN_USER_INITIATED_JOBS` permission:
   ```xml
   <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />

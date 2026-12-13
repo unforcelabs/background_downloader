@@ -66,16 +66,12 @@ class MemoryTaskQueue implements TaskQueue {
   /// Active tasks count by group
   final _activeByGroup = <String, int>{};
 
-  var _readyForEnqueue = Completer();
+  bool _enqueuing = false;
 
   final _enqueueErrorsStreamController = StreamController<Task>();
 
   var _paused = false;
   final _pausedTaskIds = <String>{};
-
-  MemoryTaskQueue() {
-    _readyForEnqueue.complete();
-  }
 
   @override
   Future<void> pauseAll({Iterable<DownloadTask>? tasks, String? group}) async {
@@ -168,20 +164,29 @@ class MemoryTaskQueue implements TaskQueue {
   /// Clears the [waiting] queue and resets active tasks to 0
   void reset({String? group}) {
     if (group == null) {
+      _paused = false;
+      _pausedTaskIds.clear();
       removeAll();
       enqueued.clear();
       _activeByHost.clear();
       _activeByGroup.clear();
     } else {
+      _pausedTaskIds.removeAll(
+        waiting.unorderedElements
+            .where((t) => t.group == group)
+            .map((t) => t.taskId),
+      );
       removeTasksWithGroup(group);
       final tasksToRemove = enqueued
-          .where((task) => task.group != group)
+          .where((task) => task.group == group)
           .toList(growable: false);
       for (final task in tasksToRemove) {
         if (enqueued.remove(task)) {
+          _pausedTaskIds.remove(task.taskId);
           _decrementCounts(task);
         }
       }
+      advanceQueue();
     }
   }
 
@@ -191,30 +196,29 @@ class MemoryTaskQueue implements TaskQueue {
   /// next item in the queue is enqueued, so the queue keeps going until
   /// empty, or until it cannot enqueue another task
   void advanceQueue() async {
-    if (_paused) {
-      return;
-    }
-    if (_readyForEnqueue.isCompleted) {
-      final task = getNextTask();
-      if (task == null) {
-        return;
-      }
-      _readyForEnqueue = Completer();
-      enqueued.add(task);
-      _incrementCounts(task);
-      enqueue(task).then((success) async {
-        if (!success) {
-          _log.warning(
-            'TaskId ${task.taskId} did not enqueue successfully and will be ignored',
-          );
-          if (_enqueueErrorsStreamController.hasListener) {
-            _enqueueErrorsStreamController.add(task);
-          }
+    if (_paused || _enqueuing) return;
+    final task = getNextTask();
+    if (task == null) return;
+    _enqueuing = true;
+    enqueued.add(task);
+    _incrementCounts(task);
+    var accepted = false;
+    try {
+      accepted = await enqueue(task);
+    } catch (error, trace) {
+      _log.warning('Enqueue failed for taskId ${task.taskId}', error, trace);
+    } finally {
+      // Rejection has no guaranteed terminal callback. Undo the reservation
+      // before another task checks the group, host and total limits.
+      if (!accepted) {
+        taskFinished(task);
+        if (_enqueueErrorsStreamController.hasListener) {
+          _enqueueErrorsStreamController.add(task);
         }
-        await Future.delayed(minInterval);
-        _readyForEnqueue.complete();
-      });
-      _readyForEnqueue.future.then((_) => advanceQueue());
+      }
+      await Future.delayed(minInterval);
+      _enqueuing = false;
+      advanceQueue();
     }
   }
 
@@ -226,7 +230,7 @@ class MemoryTaskQueue implements TaskQueue {
     final tasksThatHaveToWait = <Task>[];
     while (waiting.isNotEmpty) {
       var task = waiting.removeFirst();
-      if (_pausedTaskIds.contains(task.taskId)) {
+      if (enqueued.contains(task) || _pausedTaskIds.contains(task.taskId)) {
         tasksThatHaveToWait.add(task);
         continue;
       }
@@ -252,8 +256,9 @@ class MemoryTaskQueue implements TaskQueue {
   /// next task if the task was indeed managed by this queue
   @override
   void taskFinished(Task task) {
-    if (enqueued.remove(task)) {
-      _decrementCounts(task);
+    final reserved = enqueued.lookup(task);
+    if (reserved != null && enqueued.remove(reserved)) {
+      _decrementCounts(reserved);
       advanceQueue();
     }
   }
@@ -309,10 +314,9 @@ class MemoryTaskQueue implements TaskQueue {
   int get numWaiting => waiting.length;
 
   /// Number of tasks waiting to be enqueued in [group]
-  int numWaitingWithGroup(String group) =>
-      waiting.unorderedElements
-          .where((element) => element.group == group)
-          .length;
+  int numWaitingWithGroup(String group) => waiting.unorderedElements
+      .where((element) => element.group == group)
+      .length;
 
   /// Stream with [Task]s that failed to enqueue correctly
   Stream<Task> get enqueueErrors => _enqueueErrorsStreamController.stream;

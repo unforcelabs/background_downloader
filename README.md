@@ -137,19 +137,19 @@ No setup is required for Windows or Linux.
 
 ### Android
 
-This package needs Kotlin 2.1.0 or above to compile.
+The fork and example use Android Gradle Plugin 8.13.2 with Kotlin 2.3.20. Match the Kotlin version to the serialization plugin in `android/build.gradle`.
 For modern Flutter projects this should be added to the `/android/settings.gradle` file.
 ```gradle
 plugins {
     // ...
-    id "org.jetbrains.kotlin.android" version "2.1.0" apply false
+    id "org.jetbrains.kotlin.android" version "2.3.20" apply false
     // ...
 }
 ```
 For older flutter projects, the kotlin version is set in the `android/build.gradle` file as follows.
 ```gradle
 buildScript {
-    ext.kotlin_version = '2.1.0'
+    ext.kotlin_version = '2.3.20'
 }
 ```
 
@@ -170,8 +170,8 @@ Then do the same thing in macos/Runner/Release.entitlements.
 
 ## Limitations
 
-* iOS 14.0 or greater; Android API 21 or greater
-* On Android, downloads are by default limited to 9 minutes, after which the download will end with `TaskStatus.failed`. To allow for longer downloads, set the `DownloadTask.allowPause` field to true: if the task times out, it will pause and automatically resume, eventually downloading the entire file. Alternatively, [configure](doc/CONFIG.md) the downloader to allow tasks to run in the foreground, or (on Android 14 and above) set the task's [priority](doc/PARAMETERS.md#priority) to 0 to use the User Initiated Data Transfer (UIDT) service.
+* iOS 14.0 or greater; Android API 23 or greater
+* On Android, downloads are by default limited to 9 minutes, after which the download will end with `TaskStatus.failed`. To allow for longer downloads, set the `DownloadTask.allowPause` field to true: if the task times out, it will pause and automatically resume, eventually downloading the entire file. Alternatively, [configure](doc/CONFIG.md) the downloader to allow tasks to run in the foreground, or (on Android 14 and above) set the task's [priority](doc/parameters.md#priority) to 0 and supply a running notification for an immediate User Initiated Data Transfer (UIDT). Delayed tasks and completion-only notification configurations use WorkManager. Always check the enqueue result and retry a rejected handoff when the app is visible.
 * On iOS, once enqueued (i.e. `TaskStatus.enqueued`), a background download must complete within 4 hours. [Configure](doc/CONFIG.md) 'resourceTimeout' to adjust.
 * Redirects will be followed
 * Background downloads and uploads are aggressively controlled by the native platform. You should therefore always assume that a task that was started may not complete, and may disappear without providing any status or progress update to indicate why. For example, if a user swipes your app up from the iOS App Switcher, all scheduled background downloads are terminated without notification

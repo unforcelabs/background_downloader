@@ -1,3 +1,15 @@
+## UNFORCE fork changes since upstream 9.5.7
+
+* Binary uploads validate ranges and limit reads to the requested bytes.
+* The memory queue releases reservations after failed enqueue,
+  preserves unrelated groups on reset and reports filename builder errors once.
+* Startup waits for replayed database writes. Concurrent callers share the
+  replay, and late progress cannot restore a deleted terminal record.
+* Android 14+ uses a namespaced scheduler with distinct active job IDs.
+  A valid running notification is posted before UIDT callbacks start.
+  New connections use the network assigned to the job. A network change
+  leaves an active upload running.
+
 ## 9.5.7
 
 * [Android] Bug fixes:

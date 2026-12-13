@@ -2,9 +2,6 @@ package com.bbflight.background_downloader
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.job.JobInfo
-import android.app.job.JobScheduler
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -161,12 +158,13 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val runInForegroundFileSize = prefs.getInt(keyConfigForegroundFileSize, -1)
-            // UIDT (JobScheduler) is used only if task priority is 0 (max priority)
-            // and notificationConfigJsonString is set (required for foreground)
-            // and API level is >= 34 (Upside Down Cake)
-            val useJobScheduler = task.priority == 0 && 
-                                  notificationConfigJsonString != null && 
-                                  Build.VERSION.SDK_INT >= 34
+            val useJobScheduler = Build.VERSION.SDK_INT >= 34 && task.priority == 0 &&
+                    useUIDT(Build.VERSION.SDK_INT, task.priority, initialDelayMillis,
+                        notificationConfigJsonString?.let {
+                            runCatching { Json.decodeFromString<NotificationConfig>(it) }
+                                .getOrNull()?.running != null
+                        } == true
+                    )
 
             val taskRequiresWifi = taskRequiresWifi(task)
             if (taskRequiresWifi) {
@@ -175,8 +173,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
             val success: Boolean
             if (useJobScheduler) {
-                val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                val componentName = ComponentName(context, UIDTJobService::class.java)
                 val extras = PersistableBundle().apply {
                     putString(TaskWorker.keyTask, taskToJsonString(task))
                     if (notificationConfigJsonString != null) {
@@ -189,37 +185,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     }
                 }
                 
-                val jobInfoBuilder = JobInfo.Builder(task.taskId.hashCode(), componentName)
-                    .setUserInitiated(true)
-                    .setRequiredNetworkType(if (taskRequiresWifi) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
-                    .setRequiresCharging(false)
-                    .setExtras(extras)
-
-                if (task.isUploadTask()) {
-                    task.headers.entries
-                        .firstOrNull { it.key.equals("content-length", ignoreCase = true) }
-                        ?.value
-                        ?.toLongOrNull()
-                        ?.takeIf { it > 0 }
-                        ?.let { jobInfoBuilder.setEstimatedNetworkBytes(0, it) }
-                }
-                
-                if (initialDelayMillis > 0) {
-                    jobInfoBuilder.setMinimumLatency(initialDelayMillis)
-                }
-                // JobScheduler will persist tasks across reboots if strictly necessary, 
-                // but WorkManager handles this better. 
-                // However user requested UIDT which implies immediate execution mostly.
-                // We set persisted to true? JobInfo.Builder.setPersisted(true) requires RECEIVE_BOOT_COMPLETED.
-                // WorkManager handles persistence. JobScheduler needs manual handling?
-                // UIDT is mostly for immediate user-initiated transfers.
-                // Let's set persisted to true if we can, but we need the permission.
-                // For now, default to false (not persisted across reboot) unless we add permission.
-                // background_downloader typically expects persistence?
-                // JobScheduler jobs are not persisted by default.
-                
-                val result = jobScheduler.schedule(jobInfoBuilder.build())
-                success = (result == JobScheduler.RESULT_SUCCESS)
+                success = UIDTScheduler.schedule(context, task, extras, taskRequiresWifi)
                 if (!success) {
                     Log.w(TAG, "Unable to schedule JobScheduler job for taskId ${task.taskId}")
                 }
@@ -374,9 +340,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
             var jobCanceled = false
             if (Build.VERSION.SDK_INT >= 34) {
-                val jobScheduler =
-                    context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                jobScheduler.getPendingJob(taskId.hashCode())?.let { jobInfo ->
+                for ((jobScheduler, jobInfo) in UIDTScheduler.pending(context)) {
                     val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
                     if (taskJson != null) {
                         try {
@@ -396,7 +360,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                                     NotificationService.groupNotificationWithTaskId(taskId)
                                 with(NotificationManagerCompat.from(context)) {
                                     if (notificationGroup == null) {
-                                        cancel(task.taskId.hashCode())
+                                        cancel(jobInfo.id)
                                     } else {
                                         // update notification for group
                                         NotificationService.createUpdateNotificationWorker(
@@ -844,10 +808,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             counter++
         }
         if (Build.VERSION.SDK_INT >= 34) {
-            val jobScheduler =
-                applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-            val jobs = jobScheduler.allPendingJobs
-            for (jobInfo in jobs) {
+            for ((jobScheduler, jobInfo) in UIDTScheduler.pending(applicationContext)) {
                 val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
                 if (taskJson != null) {
                     try {
@@ -866,7 +827,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                                 NotificationService.groupNotificationWithTaskId(task.taskId)
                             with(NotificationManagerCompat.from(applicationContext)) {
                                 if (notificationGroup == null) {
-                                    cancel(task.taskId.hashCode())
+                                    cancel(jobInfo.id)
                                 } else {
                                     // update notification for group
                                     NotificationService.createUpdateNotificationWorker(
@@ -921,10 +882,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 }
             }
             if (Build.VERSION.SDK_INT >= 34) {
-                val jobScheduler =
-                    applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                val jobs = jobScheduler.allPendingJobs
-                for (jobInfo in jobs) {
+                for ((_, jobInfo) in UIDTScheduler.pending(applicationContext)) {
                     val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
                     if (taskJson != null) {
                         try {

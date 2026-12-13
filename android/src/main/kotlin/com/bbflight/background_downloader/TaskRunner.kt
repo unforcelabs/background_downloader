@@ -29,6 +29,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.SocketException
 import java.net.URL
+import java.net.URLConnection
 import java.net.URLDecoder
 import java.net.MalformedURLException
 import kotlin.concurrent.read
@@ -42,6 +43,9 @@ import androidx.work.WorkManager
  */
 interface TaskJobContext {
     val appContext: Context
+
+    /** WorkManager uses the app route. JobScheduler can supply a per-job route. */
+    fun openTaskConnection(url: URL, proxy: Proxy): URLConnection = url.openConnection(proxy)
     
     // Mutable properties needed for NotificationService and Task execution
     var task: Task
@@ -610,7 +614,7 @@ open class TaskRunner(
                 BDPlugin.haveLoggedProxyMessage = true
             }
             with(withContext(Dispatchers.IO) {
-                url.openConnection(proxy ?: Proxy.NO_PROXY)
+                context.openTaskConnection(url, proxy ?: Proxy.NO_PROXY)
             } as HttpURLConnection) {
                 activeConnection = this
                 try {

@@ -24,10 +24,12 @@ The plugin's architecture separates the public API from the internal implementat
 
 ## Testing
 
-To run the tests for this plugin, use the following command:
+A clean checkout needs the generated Mockito fixtures before testing.
 
 ```bash
-flutter test
+flutter pub get
+dart run build_runner build
+flutter test --no-pub
 ```
 
 ### Integration Tests

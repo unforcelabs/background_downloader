@@ -248,7 +248,7 @@ class NotificationReceiver : BroadcastReceiver() {
                     val task = Json.decodeFromString<Task>(taskJsonString)
                     BDPlugin.cancelInactiveTask(context, task)
                     with(NotificationManagerCompat.from(context)) {
-                        cancel(task.taskId.hashCode())
+                        cancel(bundle.getInt(keyNotificationId, task.taskId.hashCode()))
                     }
                 } else {
                     Log.d(TAG, "task was null")
@@ -518,7 +518,8 @@ object NotificationService {
             return
         }
         // need to show a notification
-        taskWorker.notificationId = taskWorker.task.taskId.hashCode()
+        taskWorker.notificationId = (taskWorker as? UIDTJobService.UIDTJobContext)
+            ?.params?.jobId ?: taskWorker.task.taskId.hashCode()
         if (!createdNotificationChannel) {
             createNotificationChannel(taskWorker.appContext)
         }
@@ -725,7 +726,7 @@ object NotificationService {
                     taskWorker.appContext,
                     taskWorker.notificationId,
                     cancelIntent,
-                    PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 builder.addAction(
                     R.drawable.outline_cancel_24,
@@ -757,6 +758,7 @@ object NotificationService {
             NotificationType.paused -> {
                 // cancel button
                 val cancelBundle = Bundle().apply {
+                    putInt(NotificationReceiver.keyNotificationId, taskWorker.notificationId)
                     putString(NotificationReceiver.keyTaskId, taskWorker.task.taskId)
                     putString(
                         NotificationReceiver.keyTask, taskJsonString
@@ -772,7 +774,7 @@ object NotificationService {
                     taskWorker.appContext,
                     taskWorker.notificationId,
                     cancelIntent,
-                    PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 builder.addAction(
                     R.drawable.outline_cancel_24,
@@ -947,6 +949,24 @@ object NotificationService {
         }
     }
 
+
+    /** UIDT has a deadline independent of Dart callbacks and the update queue. */
+    internal fun initialUIDTNotification(
+        context: Context, task: Task, config: NotificationConfig
+    ): android.app.Notification {
+        val running = requireNotNull(config.running)
+        if (!createdNotificationChannel) createNotificationChannel(context)
+        val icon = if (task.isDownloadTask()) R.drawable.outline_file_download_24
+            else R.drawable.outline_file_upload_24
+        val group = config.groupNotificationId.takeIf { it.isNotEmpty() }
+            ?.let { groupNotifications[it] ?: GroupNotification(it, config) }
+        return Builder(context, notificationChannelId)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSmallIcon(icon).setShowWhen(false).setOngoing(true)
+            .setContentTitle(replaceTokens(running.title, task, 0.0, groupNotification = group))
+            .setContentText(replaceTokens(running.body, task, 0.0, groupNotification = group))
+            .build()
+    }
 
     /**
      * Create the notification channel to use for download notifications

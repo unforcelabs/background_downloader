@@ -15,6 +15,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.net.Proxy
+import java.net.URL
+import java.net.URLConnection
 
 internal enum class UIDTRunStateValue { RUNNING, FINALIZING, FINISHED, STOPPED }
 
@@ -103,6 +106,20 @@ class UIDTJobService : JobService() {
             }
         }
 
+        // Post synchronously before callbacks, token refresh or the shared
+        // notification queue can delay the first visible progress update.
+        if (Build.VERSION.SDK_INT >= 34 && params.isUserInitiatedJob) {
+            val config = jobContext.notificationConfig
+            if (config?.running == null) return false
+            val id = if (config.groupNotificationId.isEmpty()) params.jobId
+                else "groupNotification${config.groupNotificationId}".hashCode()
+            jobContext.notificationId = id
+            setNotification(
+                params, id, NotificationService.initialUIDTNotification(this, jobContext.task, config),
+                JOB_END_NOTIFICATION_POLICY_REMOVE
+            )
+        }
+
         lateinit var runningJob: RunningJob
         val job = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
             try {
@@ -128,6 +145,14 @@ class UIDTJobService : JobService() {
         return true // Work is still running on background thread
     }
 
+    override fun onNetworkChanged(params: JobParameters) {
+        // Only future connections use the new route. Reopening an active PUT
+        // could repeat bytes that the server has already accepted.
+        if (Build.VERSION.SDK_INT >= 34) {
+            jobs[params.jobId]?.context?.route?.assigned = params.network?.let { it::openConnection }
+        }
+    }
+
     override fun onStopJob(params: JobParameters?): Boolean {
         Log.i(TaskRunner.TAG, "Stopping UIDT JobService")
         if (params == null) return true
@@ -148,6 +173,13 @@ class UIDTJobService : JobService() {
      * Context for a single job execution, holding the state for that specific task/job
      */
     class UIDTJobContext(val service: JobService, val params: JobParameters) : TaskJobContext {
+        internal val route = UIDTConnectionRoute(
+            if (Build.VERSION.SDK_INT >= 34) params.network?.let { it::openConnection } else null
+        )
+
+        override fun openTaskConnection(url: URL, proxy: Proxy): URLConnection =
+            route.open(url, proxy)
+
         // TaskJobContext Properties
         override lateinit var task: Task
         override var notificationConfig: NotificationConfig? = null
@@ -191,7 +223,7 @@ class UIDTJobService : JobService() {
             notificationType: Int
         ) {
             if (Build.VERSION.SDK_INT >= 34) {
-                service.setNotification(params, notificationId, notification, notificationType)
+                service.setNotification(params, notificationId, notification, JOB_END_NOTIFICATION_POLICY_REMOVE)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 service.startForeground(notificationId, notification, notificationType)
             } else {
